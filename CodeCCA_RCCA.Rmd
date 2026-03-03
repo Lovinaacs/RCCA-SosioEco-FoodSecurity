@@ -1,0 +1,451 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+  word_document: default
+params:
+  data_file: "pangan.xlsx"
+  sheet: "Sheet3"
+---
+#READ LIBRARY
+```{r}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+library(readxl)
+library(robustbase)
+library(MASS)
+library(CCP)
+library(ggplot2)
+library(mvShapiroTest)
+library(lmtest)
+library(rrcov)
+library(MVN)
+library(dplyr)
+library(CCA)
+library(gridExtra)
+library(psych)
+```
+
+#READ DATA
+```{r}
+dt <- read_excel('~/pangan.xlsx', sheet = 'Sheet3')
+X <- as.data.frame(dt[, c("miskin", "laju_penduduk", "laju_pdrb", "ipm", "tpt")])
+Y <- as.data.frame(dt[, c("pangan", "stunting", "produktivitas_padi", "kalori", "air_minum")])
+```
+
+```{r}
+# ukuran sampel dan banyak variabel
+n <- nrow(X)
+p <- ncol(X)
+q <- ncol(Y)
+```
+
+#Statistik Deskriptif
+```{r}
+data_all <- cbind(X, Y)
+descriptive_stats <- psych::describe(data_all)
+descriptive_summary <- descriptive_stats %>%
+  select(mean, sd, min, max, skew, kurtosis) %>%
+  round(3)
+print(descriptive_summary)
+```
+
+#Univariate Outlier Check Using Z-Score
+```{r}
+z_scores_df <- as.data.frame(scale(data_all))
+colnames(z_scores_df) <- colnames(data_all)
+
+threshold <- 3
+
+outlier_detail_list <- lapply(names(z_scores_df), function(var) {
+  z_values <- z_scores_df[[var]]
+  outlier_idx <- which(abs(z_values) > threshold)
+  
+  if (length(outlier_idx) > 0) {
+    data.frame(
+      Variable = var,
+      Index = outlier_idx,
+      Z_Score = round(z_values[outlier_idx], 3),
+      Abs_Z_Score = round(abs(z_values[outlier_idx]), 3),
+      Direction = ifelse(z_values[outlier_idx] > 0, "Positive (High)", "Negative (Low)")
+    )
+  } else {
+    NULL  
+  }
+})
+
+outlier_detail_df <- do.call(rbind, outlier_detail_list)
+
+print(outlier_detail_df)
+```
+
+#Checking Outliers using Mahalanobis Distance
+```{r}
+# X Group
+md_X <- mahalanobis(X, colMeans(X), cov(X))
+cutoff_X <- qchisq(0.975, df = ncol(X))  # 97.5% quantile
+outliers_X <- which(md_X > cutoff_X)
+
+# Y Group
+md_Y <- mahalanobis(Y, colMeans(Y), cov(Y))
+cutoff_Y <- qchisq(0.975, df = ncol(Y))
+outliers_Y <- which(md_Y > cutoff_Y)
+
+outliers_X
+outliers_Y
+```
+
+#Checking Outliers using Robust Mahalanobis Distance
+```{r}
+mcd_X <- CovMcd(X, nsamp = "deterministic")
+dist_X <- mahalanobis(X, center = mcd_X$center, cov = mcd_X$cov)
+cutoff <- qchisq(0.975, df = ncol(X))
+outliers_X <- which(dist_X > cutoff)
+outliers_X
+```
+
+```{r}
+mcd_Y <- CovMcd(Y, nsamp = "deterministic")
+dist_Y <- mahalanobis(Y, center = mcd_Y$center, cov = mcd_Y$cov)
+cutoff <- qchisq(0.975, df = ncol(Y))
+outliers_Y <- which(dist_Y > cutoff)
+outliers_Y
+```
+
+```{r}
+plot(mcd_X)
+plot(mcd_Y)
+```
+
+#Normality Test
+```{r}
+mvShapiro.Test(as.matrix(X))
+mvShapiro.Test(as.matrix(Y))
+```
+
+#NON-MULTIKOLINEARITAS
+```{r}
+dummy <- rep(1, nrow(dt))
+modX <- lm(dummy ~ ., data = X)
+modY <- lm(dummy ~ ., data = Y)
+
+car::vif(modX)
+car::vif(modY)
+```
+
+#LINEARITAS PAIR
+```{r}
+pairs <- expand.grid(X = colnames(X), Y = colnames(Y), stringsAsFactors = FALSE)
+
+results <- data.frame(X = character(), Y = character(), F_stat = numeric(), p_value = numeric(), stringsAsFactors = FALSE)
+
+for (i in seq_len(nrow(pairs))) {
+  x_var <- pairs$X[i]
+  y_var <- pairs$Y[i]
+  
+  model <- lm(Y[[y_var]] ~ X[[x_var]])
+  rst <- resettest(model, power = 2:3, type = "fitted")
+  
+  results <- rbind(results, data.frame(
+    X = x_var,
+    Y = y_var,
+    F_stat = rst$statistic[[1]],
+    p_value = rst$p.value
+  ))
+}
+
+results$p_value <- round(results$p_value, 4)
+results
+```
+
+#CCA KLASIK
+```{r}
+X<-scale(X)
+Y<-scale(Y)
+Sxx <- cor(X)
+Syy <- cor(Y)
+Sxy <- cor(X, Y)
+Syx <- t(Sxy)
+
+M <- solve(Sxx) %*% Sxy %*% solve(Syy) %*% Syx
+eigenM <- eigen(M)
+lambda <- eigenM$values
+```
+
+## Canonical Correlation
+```{r}
+r <- sqrt(lambda)                 # canonical correlations
+round(r, 4)
+```
+##Bobot Kanonik
+```{r}
+a_raw <- eigenM$vectors
+a <- apply(a_raw, 2, function(v) {
+  denom <- as.numeric(sqrt(t(v) %*% Sxx %*% v))
+  v / denom
+})
+
+b <- apply(a, 2, function(ai) {
+  solve(Syy) %*% Syx %*% ai
+})
+
+b <- apply(b, 2, function(v) {
+  denom <- as.numeric(sqrt(t(v) %*% Syy %*% v))
+  v / denom
+})
+
+round(a, 4)
+round(b, 4)
+```
+
+##Uji Signifikansi Simultan dan Parsial
+```{r}
+cat("\n=== Uji Signifikansi Simultan (CCA Klasik) ===\n")
+
+uji_wilks     <- p.asym(r, n, p, q, tstat = "Wilks")
+uji_pillai    <- p.asym(r, n, p, q, tstat = "Pillai")
+uji_hotelling <- p.asym(r, n, p, q, tstat = "Hotelling")
+
+hasil_simultan_classic <- data.frame(
+  Statistik = c("Wilks' Lambda", "Pillai's Trace", 
+                "Hotelling-Lawley Trace"),
+  Stat      = round(c(uji_wilks$stat[1], uji_pillai$stat[1], 
+                      uji_hotelling$stat[1]), 4),
+  F_value   = round(c(uji_wilks$approx[1], uji_pillai$approx[1], 
+                      uji_hotelling$approx[1]), 4),
+  df1       = c(uji_wilks$df1[1], uji_pillai$df1[1], 
+                uji_hotelling$df1[1]),
+  df2       = round(c(uji_wilks$df2[1], uji_pillai$df2[1], 
+                      uji_hotelling$df2[1]), 2),
+  p_value   = signif(c(uji_wilks$p.value[1], uji_pillai$p.value[1],
+                       uji_hotelling$p.value[1]), 4)
+)
+
+print(hasil_simultan_classic)
+```
+
+
+## Uji Signifikansi Parsial - Wilks Lambda
+```{r}
+n <- nrow(X)
+p <- ncol(X)
+q <- ncol(Y)
+
+lambda_values <- lambda
+
+wilks_test <- p.asym(lambda_values, n, p, q, tstat = "Wilks")
+
+wilks_test
+```
+
+## Muatan Kanonik
+```{r}
+# skor kanonik untuk CCA klasik
+U_scores <- as.matrix(X) %*% a
+V_scores <- as.matrix(Y) %*% b
+
+colnames(U_scores) <- paste0("U", seq_len(ncol(U_scores)))
+colnames(V_scores) <- paste0("V", seq_len(ncol(V_scores)))
+
+# muatan kanonik (loadings)
+loadings_X <- round(cor(X, U_scores), 4)
+loadings_Y <- round(cor(Y, V_scores), 4)
+
+loadings_X
+loadings_Y
+```
+
+## Muatan Silang Kanonik
+```{r}
+cross_X_on_V <- round(cor(X, V_scores), 4)
+cross_Y_on_U <- round(cor(Y, U_scores), 4)
+
+cross_X_on_V
+cross_Y_on_U
+```
+
+## Redudansi 
+```{r}
+mean_sq_loading_X <- apply(loadings_X^2, 2, mean)
+mean_sq_loading_Y <- apply(loadings_Y^2, 2, mean)
+
+redund_X <- mean_sq_loading_X * (r^2)
+redund_Y <- mean_sq_loading_Y * (r^2)
+
+redund_table <- data.frame(
+  Canonical = seq_len(length(r)),
+  Rho       = round(r, 4),
+  Redund_X  = round(redund_X, 4),
+  Redund_Y  = round(redund_Y, 4)
+)
+
+cat("\n=== Redundancy per canonical variate ===\n")
+print(redund_table)
+
+cat("\n=== Total redundancy ===\n")
+print(data.frame(
+  TotalRedundancy_X = round(sum(redund_X), 4),
+  TotalRedundancy_Y = round(sum(redund_Y), 4)
+))
+```
+
+#RCCA-DetMCD
+```{r}
+rcc_mcd <-CovMcd(data_all, nsamp = "deterministic")
+rcc_S_all     <- rcc_mcd$cov
+rcc_center_all <- rcc_mcd$center
+
+rcc_Sxx <- rcc_S_all[1:p, 1:p]
+rcc_Syy <- rcc_S_all[(p+1):(p+q), (p+1):(p+q)]
+rcc_Sxy <- rcc_S_all[1:p, (p+1):(p+q)]
+rcc_Syx <- t(rcc_Sxy)
+
+rcc_invSxx <- try(solve(rcc_Sxx), silent = TRUE)
+if (inherits(rcc_invSxx, "try-error")) rcc_invSxx <- MASS::ginv(rcc_Sxx)
+
+rcc_invSyy <- try(solve(rcc_Syy), silent = TRUE)
+if (inherits(rcc_invSyy, "try-error")) rcc_invSyy <- MASS::ginv(rcc_Syy)
+
+rcc_M <- rcc_invSxx %*% rcc_Sxy %*% rcc_invSyy %*% rcc_Syx
+rcc_eig <- eigen(rcc_M)
+```
+
+```{r}
+rcc_eig$vectors
+```
+
+
+## Robust Canonical Correlation
+```{r}
+rcc_cor <- sqrt(pmax(0, Re(rcc_eig$values)))
+
+rcc_order <- order(rcc_cor, decreasing = TRUE)
+rcc_cor   <- rcc_cor[rcc_order]
+rcc_vecs  <- Re(rcc_eig$vectors)[, rcc_order, drop = FALSE]
+
+cat("\n=== Robust Canonical Correlations (RCCA) ===\n")
+print(round(rcc_cor, 4))
+```
+## Bobot Kanonik
+```{r}
+rcc_A <- rcc_vecs
+
+for (i in seq_len(ncol(rcc_A))) {
+  fA <- sqrt(as.numeric(t(rcc_A[, i]) %*% rcc_Sxx %*% rcc_A[, i]))
+  if (fA < .Machine$double.eps) fA <- 1
+  rcc_A[, i] <- rcc_A[, i] / fA
+}
+
+rcc_B <- matrix(0, q, ncol(rcc_A))
+for (i in seq_len(ncol(rcc_A))) {
+  temp <- rcc_invSyy %*% rcc_Syx %*% rcc_A[, i]
+  if (rcc_cor[i] > 1e-12) {
+    b_raw <- temp / rcc_cor[i]
+    fB <- sqrt(as.numeric(t(b_raw) %*% rcc_Syy %*% b_raw))
+    if (fB < .Machine$double.eps) fB <- 1
+    rcc_B[, i] <- b_raw / fB
+  }
+}
+
+cat("\n=== RCCA Weights A (X) ===\n")
+print(round(rcc_A, 4))
+cat("\n=== RCCA Weights B (Y) ===\n")
+print(round(rcc_B, 4))
+```
+
+##Uji Signifikansi Simultan dan Parsial
+```{r}
+cat("\n=== Uji Signifikansi Simultan (RCCA-DetMCD) ===\n")
+
+uji_wilks     <- p.asym(rcc_cor, n, p, q, tstat = "Wilks")
+uji_pillai    <- p.asym(rcc_cor, n, p, q, tstat = "Pillai")
+uji_hotelling <- p.asym(rcc_cor, n, p, q, tstat = "Hotelling")
+
+hasil_simultan_rcca <- data.frame(
+  Statistik = c("Wilks' Lambda", "Pillai's Trace", 
+                "Hotelling-Lawley Trace"),
+  Stat      = round(c(uji_wilks$stat[1], uji_pillai$stat[1], 
+                      uji_hotelling$stat[1]), 4),
+  F_value   = round(c(uji_wilks$approx[1], uji_pillai$approx[1], 
+                      uji_hotelling$approx[1]), 4),
+  df1       = c(uji_wilks$df1[1], uji_pillai$df1[1], 
+                uji_hotelling$df1[1]),
+  df2       = round(c(uji_wilks$df2[1], uji_pillai$df2[1], 
+                      uji_hotelling$df2[1]), 2),
+  p_value   = signif(c(uji_wilks$p.value[1], uji_pillai$p.value[1], 
+                       uji_hotelling$p.value[1]), 4)
+)
+
+print(hasil_simultan_rcca)
+```
+
+
+## Uji Signifikansi Parsial - Wilks Lambda
+```{r}
+rcc_test_wilks  <- p.asym(rcc_cor, n, p, q, tstat = "Wilks")
+print(rcc_test_wilks)
+```
+
+## Canonical Variates
+```{r}
+rcc_Xmat <- as.matrix(scale(X, center = rcc_center_all[1:p], scale = FALSE))
+rcc_Ymat <- as.matrix(scale(Y, center = rcc_center_all[(p+1):(p+q)], scale = FALSE))
+
+rcc_U <- rcc_Xmat %*% rcc_A
+rcc_V <- rcc_Ymat %*% rcc_B
+
+colnames(rcc_U) <- paste0("U_rcc_", seq_len(ncol(rcc_U)))
+colnames(rcc_V) <- paste0("V_rcc_", seq_len(ncol(rcc_V)))
+
+cat("\n=== First 5 RCCA U-scores ===\n")
+print(head(rcc_U, 5))
+cat("\n=== First 5 RCCA V-scores ===\n")
+print(head(rcc_V, 5))
+```
+
+## Muatan Kanonik Robust
+```{r}
+rcc_load_X <- cor(X, rcc_U)
+rcc_load_Y <- cor(Y, rcc_V)
+
+cat("\n=== RCCA Canonical Loadings (X on U) ===\n")
+print(round(rcc_load_X, 4))
+cat("\n=== RCCA Canonical Loadings (Y on V) ===\n")
+print(round(rcc_load_Y, 4))
+```
+
+## Muatan Silang Kanonik
+```{r}
+rcc_cross_XV <- cor(X, rcc_V)
+rcc_cross_YU <- cor(Y, rcc_U)
+
+cat("\n=== RCCA Cross Loadings (X on V) ===\n")
+print(round(rcc_cross_XV, 4))
+cat("\n=== RCCA Cross Loadings (Y on U) ===\n")
+print(round(rcc_cross_YU, 4))
+```
+
+## Redudansi Robust
+```{r}
+rcc_msq_X <- apply(rcc_load_X^2, 2, mean)
+rcc_msq_Y <- apply(rcc_load_Y^2, 2, mean)
+
+rcc_red_X <- rcc_msq_X * (rcc_cor^2)
+rcc_red_Y <- rcc_msq_Y * (rcc_cor^2)
+
+rcc_redundancy <- data.frame(
+  Canonical = seq_along(rcc_cor),
+  Rho = round(rcc_cor, 4),
+  Redund_X = round(rcc_red_X, 4),
+  Redund_Y = round(rcc_red_Y, 4)
+)
+
+cat("\n=== RCCA Redundancy per variate ===\n")
+print(rcc_redundancy)
+
+cat("\n=== Total RCCA Redundancy ===\n")
+print(data.frame(
+  TotalRedundancy_X = round(sum(rcc_red_X), 4),
+  TotalRedundancy_Y = round(sum(rcc_red_Y), 4)
+))
+```
+
